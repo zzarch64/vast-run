@@ -401,7 +401,19 @@ def wait_for_ssh(
 
 
 def timestamp() -> str:
-    return datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    return datetime.now(timezone.utc).strftime("%y%m%d_%H%M")
+
+
+def make_result_dir(base_dir: Path, gpu_name: str) -> Path:
+    """Create a results directory, adding _idx suffix if duplicate exists."""
+    base_name = f"{timestamp()}_{cli_gpu_name(gpu_name)}"
+    result_dir = base_dir / base_name
+    idx = 1
+    while result_dir.exists():
+        result_dir = base_dir / f"{base_name}_{idx}"
+        idx += 1
+    result_dir.mkdir(parents=True, exist_ok=True)
+    return result_dir
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -501,7 +513,8 @@ def run_lifecycle(args: argparse.Namespace) -> int:
         query=query,
     )
     offer = choose_offer(normalize_offers(search_result))
-    print(f"Selected offer: {offer_summary(offer)}", flush=True)
+    display_offer_details(offer)
+    print(f"Summary: {offer_summary(offer)}", flush=True)
 
     # Translate the spend cap into a wall-clock timeout for the workload.
     budget_seconds: float | None = None
@@ -536,6 +549,7 @@ def run_lifecycle(args: argparse.Namespace) -> int:
     target: SshTarget | None = None
     caught: BaseException | None = None
     local_result_dir: Path | None = None
+    instance_info: dict[str, Any] | None = None
 
     try:
         create_result = client.create_instance(
@@ -552,13 +566,13 @@ def run_lifecycle(args: argparse.Namespace) -> int:
         print(f"Created Vast.ai instance: {instance_id}", flush=True)
 
         attach_ssh_key(client, instance_id, public_key)
-        instance = wait_for_running(
+        instance_info = wait_for_running(
             client,
             instance_id,
             timeout_seconds=args.instance_timeout_minutes * 60,
             poll_seconds=args.poll_seconds,
         )
-        target = target_from_instance(instance)
+        target = target_from_instance(instance_info)
         print(
             f"SSH: ssh -p {target.port} -i {private_key} {target.destination}",
             flush=True,
@@ -571,6 +585,16 @@ def run_lifecycle(args: argparse.Namespace) -> int:
             poll_seconds=args.poll_seconds,
         )
         print("SSH is ready.", flush=True)
+
+        # Query and display GPU info
+        gpu_info = query_gpu_info(target, private_key)
+        if gpu_info:
+            print("\n=== GPU Instance Info ===", flush=True)
+            print(f"  GPU:         {gpu_info['name']}", flush=True)
+            print(f"  Driver:      {gpu_info['driver_version']}", flush=True)
+            if "cuda_version" in gpu_info:
+                print(f"  CUDA:        {gpu_info['cuda_version']}", flush=True)
+            print("=========================\n", flush=True)
 
         if not args.no_upload:
             run_command(
@@ -621,8 +645,7 @@ def run_lifecycle(args: argparse.Namespace) -> int:
 
     finally:
         if instance_id is not None and target is not None and not args.no_download:
-            local_result_dir = args.local_results / f"{timestamp()}_{cli_gpu_name(args.gpu_name)}_instance_{instance_id}"
-            local_result_dir.mkdir(parents=True, exist_ok=True)
+            local_result_dir = make_result_dir(args.local_results, args.gpu_name)
             try:
                 run_command(
                     build_rsync_download_command(
@@ -634,6 +657,37 @@ def run_lifecycle(args: argparse.Namespace) -> int:
                     check=False,
                 )
                 print(f"Downloaded results to {local_result_dir.resolve()}", flush=True)
+
+                # Save run info to rent.info
+                run_log = []
+                run_log.append("=== GPU Run Info ===")
+                run_log.append(f"  GPU:         {offer.get('gpu_name')} x{offer.get('num_gpus', 1)}")
+                run_log.append(f"  GPU RAM:     {offer.get('gpu_ram', 'N/A')} GB")
+                run_log.append(f"  CPU:         {offer.get('cpu_cores', 'N/A')} cores / {offer.get('cpu_ram', 'N/A')} GB RAM")
+                run_log.append(f"  Disk:        {offer.get('disk_space', 'N/A')} GB")
+                run_log.append(f"  Price:       ${offer.get('dph') or offer.get('dph_total', 'N/A')}/hr")
+                run_log.append(f"  Reliability: {offer.get('reliability') or offer.get('reliability2', 'N/A')}")
+                run_log.append(f"  Instance ID: {instance_id}")
+                run_log.append(f"  Image:       {args.image}")
+                run_log.append(f"  Max Cost:    ${args.max_cost}")
+
+                # Query GPU info and add to run.log
+                gpu_info = query_gpu_info(target, private_key)
+                if gpu_info:
+                    run_log.append(f"  GPU Name:    {gpu_info['name']}")
+                    run_log.append(f"  Driver:      {gpu_info['driver_version']}")
+                    if "cuda_version" in gpu_info:
+                        run_log.append(f"  CUDA:        {gpu_info['cuda_version']}")
+
+                run_log.append("=========================")
+                run_log.append("")
+
+                (local_result_dir / "rent.info").write_text("\n".join(run_log))
+
+                if gpu_info:
+                    cuda_str = gpu_info.get('cuda_version', 'N/A')
+                    print(f"GPU info: {gpu_info['name']}, cuda={cuda_str}", flush=True)
+
             except Exception as exc:
                 print(f"Warning: failed to download results: {exc}", file=sys.stderr, flush=True)
 
@@ -652,6 +706,55 @@ def run_lifecycle(args: argparse.Namespace) -> int:
             return int(caught.returncode)
         raise caught
     return 0
+
+
+def query_gpu_info(target: SshTarget, identity_file: Path) -> dict[str, str] | None:
+    """Query GPU name, driver version, CUDA version from the instance."""
+    # Try multiple query formats for robustness
+    queries = [
+        "nvidia-smi --query-gpu=name,driver_version,cuda_version --format=csv,noheader,nounits 2>/dev/null",
+        "nvidia-smi --query-gpu=name,driver_version --format=csv,noheader,nounits 2>/dev/null",
+    ]
+    for query in queries:
+        cmd = build_ssh_command(target, query, identity_file=identity_file, batch_mode=True)
+        try:
+            result = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
+            if result.returncode == 0 and result.stdout.strip():
+                parts = [p.strip() for p in result.stdout.strip().split(",")]
+                if len(parts) >= 2:
+                    info = {"name": parts[0], "driver_version": parts[1]}
+                    if len(parts) >= 3 and parts[2]:
+                        info["cuda_version"] = parts[2]
+                    # Try to extract CUDA version from nvidia-smi header if not in query result
+                    if "cuda_version" not in info:
+                        header_cmd = build_ssh_command(
+                            target, "nvidia-smi | grep -oP 'CUDA Version: \\K[0-9.]+' 2>/dev/null || echo ''",
+                            identity_file=identity_file, batch_mode=True
+                        )
+                        header_result = subprocess.run(header_cmd, capture_output=True, text=True, timeout=5)
+                        if header_result.returncode == 0 and header_result.stdout.strip():
+                            info["cuda_version"] = header_result.stdout.strip()
+                    return info
+        except (subprocess.TimeoutExpired, Exception):
+            continue
+    return None
+
+
+def display_offer_details(offer: dict[str, Any]) -> None:
+    """Show detailed offer information."""
+    gpu_ram = offer.get("gpu_ram")
+    gpu_ram_str = f"{gpu_ram} GB" if gpu_ram else "N/A"
+
+    print("\n=== Selected GPU Offer ===", flush=True)
+    print(f"  GPU:         {offer.get('gpu_name')} x{offer.get('num_gpus', 1)}")
+    print(f"  GPU RAM:     {gpu_ram_str}")
+    print(f"  CPU:         {offer.get('cpu_cores', 'N/A')} cores")
+    print(f"  RAM:         {offer.get('cpu_ram', 'N/A')} GB")
+    print(f"  Disk:        {offer.get('disk_space', 'N/A')} GB")
+    print(f"  Price:       ${offer.get('dph') or offer.get('dph_total', 'N/A')}/hr")
+    print(f"  Reliability: {offer.get('reliability') or offer.get('reliability2', 'N/A')}")
+    print(f"  Verified:    {offer.get('verified', False)}")
+    print("=========================\n", flush=True)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
