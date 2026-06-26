@@ -29,6 +29,27 @@ run --command → rsync results back → destroy instance
   GPU time would exceed the budget at the offer's hourly price, then results are
   still downloaded and the instance destroyed. Set `--max-cost 0` to disable.
 
+## Batch everything into one launch
+
+Each invocation rents, boots, rsyncs, and tears down a *fresh* instance. For a
+small job the boot/teardown churn — not the compute — dominates the bill, and
+big GPUs (B200, H100) bill by uptime. Iterating one experiment per launch is the
+most common way to waste money. Make every launch the final one:
+
+- **One program, all experiments.** Put every sweep / probe / variation you'll
+  want into a single binary (or one `--command`) so one run emits all outputs.
+  Need another experiment? Add it to the same program and do *one* more run — do
+  not launch per experiment.
+- **Decide all the data up front.** List the experiments before launching. If
+  mid-analysis you realize you need another sweep, fold it into the existing
+  program and relaunch once, rather than launching repeatedly.
+- **Get the code right locally first.** You usually can't compile CUDA locally,
+  so re-read the diff carefully — a one-line typo burns a whole rental. Keep the
+  build first in `--command` (`make && ./run`) so a build error fails fast/cheap.
+
+**Rule of thumb:** about to launch a second time for the same investigation?
+Stop, list everything else you'll want, then launch once with all of it.
+
 ## Prerequisites (once)
 
 ```bash
