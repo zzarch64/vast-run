@@ -1,6 +1,6 @@
 ---
-name: vastai-cuda
-description: Use when you need to run a project's code or CUDA workload on one or more rented vast.ai GPUs and collect the result data — provisions an instance, uploads the repo, runs a command, downloads results, and destroys the instance automatically (even on failure).
+name: vast-run
+description: Use when you need to run a project's code or GPU workload on one or more rented vast.ai GPUs and collect the result data — provisions an instance, uploads the repo, runs a command, downloads results, and destroys the instance automatically (even on failure).
 ---
 
 # vast.ai On-Demand GPU Runs
@@ -20,8 +20,9 @@ run --command → rsync results back → destroy instance
 
 - **Project-agnostic**: the remote dir is derived from the local directory's
   name (`/workspace/<name>`), so the same script works in any repo.
-- Results land locally in `vast_results/<timestamp>_<gpu>_<instance_id>/`, so
-  multiple GPUs never overwrite each other and you can tell which run is which.
+- Results land locally in `vast_results/<YYMMDD_HHMM>_<gpu>/`, so multiple GPUs
+  never overwrite each other and you can tell which run is which.
+- Duplicate runs append `_1`, `_2`, etc. to the directory name.
 - Remote stdout/stderr is tee'd to `vast_results/command.log` on the instance
   and comes back with the download.
 - **Spend cap**: every run is capped at a per-run USD budget (default **$1**,
@@ -65,10 +66,10 @@ The script registers your `~/.ssh/id_ed25519.pub` with vast.ai automatically.
 Always dry-run first (no `--yes` = just picks an offer, creates nothing):
 
 ```bash
-python ~/.claude/skills/vastai-cuda/vast_run.py --gpu-name H100_NVL \
+python ~/.claude/skills/vast-run/vast_run.py --gpu-name H100_NVL \
   --command 'make && ./my_kernel'        # dry run: shows the chosen offer
 
-python ~/.claude/skills/vastai-cuda/vast_run.py --yes --gpu-name H100_NVL \
+python ~/.claude/skills/vast-run/vast_run.py --yes --gpu-name H100_NVL \
   --command 'make && ./my_kernel'        # --yes actually rents + runs + destroys
 ```
 
@@ -85,12 +86,12 @@ To fetch data back, have `--command` write files into the remote results dir
 
 ```bash
 for GPU in B200 H100_NVL RTX_5090 RTX_4090; do
-  python ~/.claude/skills/vastai-cuda/vast_run.py --yes --gpu-name "$GPU" \
+  python ~/.claude/skills/vast-run/vast_run.py --yes --gpu-name "$GPU" \
     --command 'make bench && ./bench > vast_results/bench.txt'
 done
 ```
 
-Each run produces its own `vast_results/<timestamp>_<gpu>_<instance_id>/`.
+Each run produces its own `vast_results/<YYMMDD_HHMM>_<gpu>/` (with `_idx` suffix for duplicates).
 
 ## Useful flags
 
@@ -107,7 +108,7 @@ Each run produces its own `vast_results/<timestamp>_<gpu>_<instance_id>/`.
 | `--keep-instance` | Don't destroy afterward (debugging — remember to `vastai destroy` yourself). |
 | `--no-upload` / `--no-download` | Skip the rsync up / down steps. |
 
-Run `python ~/.claude/skills/vastai-cuda/vast_run.py --help` for the full list.
+Run `python ~/.claude/skills/vast-run/vast_run.py --help` for the full list.
 
 ## If you only need to poke around manually
 

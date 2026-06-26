@@ -1,7 +1,7 @@
-# vastai-cuda
+# vast-run
 
 A [Claude Code](https://claude.com/claude-code) skill that runs a project's code
-or CUDA workload on one or more rented [vast.ai](https://vast.ai) GPUs and
+or GPU workload on one or more rented [vast.ai](https://vast.ai) GPUs and
 collects the result data — provisioning an instance, uploading the repo, running
 a command, downloading results, and **destroying the instance automatically**
 (even on failure), with a per-run spend cap.
@@ -17,7 +17,7 @@ a command, downloading results, and **destroying the instance automatically**
 Clone (or symlink) into your Claude Code skills directory:
 
 ```bash
-git clone <this-repo> ~/.claude/skills/vastai-cuda
+git clone <this-repo> ~/.claude/skills/vast-run
 ```
 
 The skill activates automatically when a task involves running code on vast.ai GPUs.
