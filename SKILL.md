@@ -53,23 +53,39 @@ Stop, list everything else you'll want, then launch once with all of it.
 
 ## Prerequisites (once)
 
+The `vastai` Python SDK must be importable by whatever interpreter runs the
+script. A bare `pip install vastai` assumes write access to the system Python
+and typically fails with **`Permission denied`** on shared / managed machines.
+Use [uv](https://docs.astral.sh/uv/) to create an isolated virtualenv instead:
+
 ```bash
-python -m pip install vastai
+# 1. Install uv (skip if `uv --version` already works)
+curl -LsSf https://astral.sh/uv/install.sh | sh
+
+# 2. Dedicated venv + SDK install (no root / no system packages touched)
+uv venv ~/.claude/skills/vast-run/.venv
+uv pip install --python ~/.claude/skills/vast-run/.venv/bin/python vastai
+
+# 3. API key + SSH key
 export VASTAI=...                      # or VAST_API_KEY, or ~/.config/vastai/vast_api_key
 ssh-keygen -t ed25519                  # if you don't already have ~/.ssh/id_ed25519
 ```
 
 The script registers your `~/.ssh/id_ed25519.pub` with vast.ai automatically.
 
+**Always run the script with the venv's interpreter** so it can `import vastai`.
+The examples below use `~/.claude/skills/vast-run/.venv/bin/python` directly; equivalently you can
+`source ~/.claude/skills/vast-run/.venv/bin/activate` once and then use plain `python`.
+
 ## Run on one GPU
 
 Always dry-run first (no `--yes` = just picks an offer, creates nothing):
 
 ```bash
-python ~/.claude/skills/vast-run/vast_run.py --gpu-name H100_NVL \
+~/.claude/skills/vast-run/.venv/bin/python ~/.claude/skills/vast-run/vast_run.py --gpu-name H100_NVL \
   --command 'make && ./my_kernel'        # dry run: shows the chosen offer
 
-python ~/.claude/skills/vast-run/vast_run.py --yes --gpu-name H100_NVL \
+~/.claude/skills/vast-run/.venv/bin/python ~/.claude/skills/vast-run/vast_run.py --yes --gpu-name H100_NVL \
   --command 'make && ./my_kernel'        # --yes actually rents + runs + destroys
 ```
 
@@ -86,7 +102,7 @@ To fetch data back, have `--command` write files into the remote results dir
 
 ```bash
 for GPU in B200 H100_NVL RTX_5090 RTX_4090; do
-  python ~/.claude/skills/vast-run/vast_run.py --yes --gpu-name "$GPU" \
+  ~/.claude/skills/vast-run/.venv/bin/python ~/.claude/skills/vast-run/vast_run.py --yes --gpu-name "$GPU" \
     --command 'make bench && ./bench > vast_results/bench.txt'
 done
 ```
@@ -108,17 +124,18 @@ Each run produces its own `vast_results/<YYMMDD_HHMM>_<gpu>/` (with `_idx` suffi
 | `--keep-instance` | Don't destroy afterward (debugging — remember to `vastai destroy` yourself). |
 | `--no-upload` / `--no-download` | Skip the rsync up / down steps. |
 
-Run `python ~/.claude/skills/vast-run/vast_run.py --help` for the full list.
+Run `~/.claude/skills/vast-run/.venv/bin/python ~/.claude/skills/vast-run/vast_run.py --help` for the full list.
 
 ## If you only need to poke around manually
 
-For a quick interactive look without the script, the raw CLI still works:
+For a quick interactive look without the script, the raw CLI still works
+(`vastai` is installed into the venv at `~/.claude/skills/vast-run/.venv/bin/vastai`):
 
 ```bash
-vastai search offers 'gpu_name=RTX_4090 num_gpus=1 verified=true rentable=true' -o 'dph+'
-vastai create instance OFFER_ID --image nvidia/cuda:12.4.0-devel-ubuntu22.04 --disk 20 --ssh --direct
-vastai ssh-url INSTANCE_ID          # connect, do your thing
-vastai destroy instance INSTANCE_ID # ALWAYS destroy when done — disk billing continues otherwise
+~/.claude/skills/vast-run/.venv/bin/vastai search offers 'gpu_name=RTX_4090 num_gpus=1 verified=true rentable=true' -o 'dph+'
+~/.claude/skills/vast-run/.venv/bin/vastai create instance OFFER_ID --image nvidia/cuda:12.4.0-devel-ubuntu22.04 --disk 20 --ssh --direct
+~/.claude/skills/vast-run/.venv/bin/vastai ssh-url INSTANCE_ID          # connect, do your thing
+~/.claude/skills/vast-run/.venv/bin/vastai destroy instance INSTANCE_ID # ALWAYS destroy when done — disk billing continues otherwise
 ```
 
 `stop` only pauses GPU billing; disk charges continue. Use `destroy` when done.

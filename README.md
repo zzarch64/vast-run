@@ -10,7 +10,7 @@ a command, downloading results, and **destroying the instance automatically**
 
 - [`SKILL.md`](SKILL.md) — the skill definition Claude Code loads (usage, flags, examples).
 - [`vast_run.py`](vast_run.py) — the standalone lifecycle script. Project-agnostic;
-  works in any repo. Run `python vast_run.py --help` for all options.
+  works in any repo. Run `~/.claude/skills/vast-run/.venv/bin/python vast_run.py --help` for all options.
 
 ## Install
 
@@ -24,17 +24,22 @@ The skill activates automatically when a task involves running code on vast.ai G
 
 ## Standalone use
 
-The script works on its own, without Claude:
+The script works on its own, without Claude. It needs the `vastai` Python SDK;
+`pip install vastai` fails with *Permission denied* on managed machines, so use
+[uv](https://docs.astral.sh/uv/) to create an isolated venv:
 
 ```bash
-python -m pip install vastai
-export VASTAI=...                 # your vast.ai API key (or VAST_API_KEY)
+# one-time setup
+curl -LsSf https://astral.sh/uv/install.sh | sh        # install uv (skip if already present)
+uv venv ~/.claude/skills/vast-run/.venv                                   # create a dedicated virtualenv
+uv pip install --python ~/.claude/skills/vast-run/.venv/bin/python vastai # install the SDK into it
+export VASTAI=...                                       # your vast.ai API key (or VAST_API_KEY)
 
 # dry run (picks an offer, creates nothing)
-python vast_run.py --gpu-name H100_NVL --command 'make && ./bench > vast_results/bench.txt'
+~/.claude/skills/vast-run/.venv/bin/python vast_run.py --gpu-name H100_NVL --command 'make && ./bench > vast_results/bench.txt'
 
 # actually rent + run + download + destroy
-python vast_run.py --yes --gpu-name H100_NVL --command 'make && ./bench > vast_results/bench.txt'
+~/.claude/skills/vast-run/.venv/bin/python vast_run.py --yes --gpu-name H100_NVL --command 'make && ./bench > vast_results/bench.txt'
 ```
 
 Every run is capped at a per-run USD budget (default **$1**, via

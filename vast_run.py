@@ -44,6 +44,40 @@ DEFAULT_REMOTE_COMMAND = "nvidia-smi"
 DEFAULT_MAX_COST_USD = 1.0
 MAX_COST_ENV_VAR = "VAST_MAX_COST_USD"
 
+# Cumulative spend ledger across runs. Every run records its estimated cost here;
+# with --budget-total, a run refuses to launch once the cumulative total is hit,
+# and each run's per-run cap is clamped to the remaining budget.
+DEFAULT_LEDGER_FILE = Path("~/.cache/vast-run/spend_ledger.json")
+
+
+def load_spent(path: Path) -> float:
+    """Cumulative USD recorded so far (0.0 if the ledger is missing/unreadable)."""
+    try:
+        return float(json.loads(path.read_text(encoding="utf-8")).get("total_usd", 0.0))
+    except (OSError, json.JSONDecodeError, ValueError, TypeError):
+        return 0.0
+
+
+def record_spend(path: Path, *, amount: float, instance_id: int | None,
+                 gpu_name: Any, price_per_hour: float, hours: float) -> float:
+    """Append one run's estimated cost to the ledger; return the new cumulative total."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+    except (OSError, json.JSONDecodeError):
+        data = {}
+    total = float(data.get("total_usd", 0.0)) + amount
+    entries = data.get("entries", []) if isinstance(data.get("entries"), list) else []
+    entries.append({
+        "ts": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "instance_id": instance_id, "gpu": gpu_name,
+        "price_per_hour": round(price_per_hour, 4), "hours": round(hours, 4),
+        "amount_usd": round(amount, 4),
+    })
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"total_usd": round(total, 4), "entries": entries}, indent=2),
+                    encoding="utf-8")
+    return total
+
 
 @dataclass(frozen=True)
 class SshTarget:
@@ -76,7 +110,12 @@ def load_vast_client(api_key: str) -> Any:
         from vastai import VastAI
     except ImportError as exc:
         raise SystemExit(
-            "Missing Vast.ai SDK. Install it with: python -m pip install vastai"
+            "Missing Vast.ai SDK (`vastai`). `pip install vastai` usually fails with "
+            "Permission denied on shared machines — use uv instead:\n"
+            "  curl -LsSf https://astral.sh/uv/install.sh | sh\n"
+            "  uv venv ~/.claude/skills/vast-run/.venv\n"
+            "  uv pip install --python ~/.claude/skills/vast-run/.venv/bin/python vastai\n"
+            "Then re-run this script with ~/.claude/skills/vast-run/.venv/bin/python."
         ) from exc
 
     return VastAI(api_key=api_key, raw=True, quiet=True)
@@ -471,10 +510,80 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--exclude", action="append", default=list(DEFAULT_EXCLUDES), help="rsync exclude pattern. Can be repeated.")
     parser.add_argument("--no-upload", action="store_true", help="Skip uploading local files.")
     parser.add_argument("--no-download", action="store_true", help="Skip downloading remote results.")
-    parser.add_argument("--instance-timeout-minutes", type=int, default=20, help="Max wait for Vast instance running status.")
-    parser.add_argument("--ssh-timeout-minutes", type=int, default=10, help="Max wait for SSH readiness.")
+    parser.add_argument("--instance-timeout-minutes", type=int, default=10, help="Max wait for Vast instance running status.")
+    parser.add_argument("--ssh-timeout-minutes", type=int, default=4, help="Max wait for SSH readiness before abandoning the host.")
+    parser.add_argument("--max-attempts", type=int, default=2, help="How many offers to try before giving up (abandons a dead host and moves to the next offer).")
     parser.add_argument("--poll-seconds", type=int, default=15, help="Polling interval.")
+    parser.add_argument("--budget-total", type=float, default=None, help="Cumulative spend cap in USD across runs (tracked in the ledger). Refuses to launch once reached; clamps each run's cap to the remainder.")
+    parser.add_argument("--ledger-file", type=Path, default=DEFAULT_LEDGER_FILE, help="Cumulative spend ledger file.")
+    parser.add_argument("--budget-reset", action="store_true", help="Reset the cumulative spend ledger to zero, then continue.")
     return parser
+
+
+def destroy_and_record(client: Any, instance_id: int, offer: Mapping[str, Any],
+                       create_wall: float, ledger_path: Path, keep: bool) -> None:
+    """Destroy the instance (unless keep) and record its estimated cost in the ledger."""
+    if keep:
+        print(f"Keeping Vast.ai instance {instance_id}; remember to destroy it manually.", flush=True)
+        return
+    try:
+        client.destroy_instance(id=instance_id)
+        print(f"Destroyed Vast.ai instance {instance_id}.", flush=True)
+    except Exception as exc:
+        print(f"Warning: failed to destroy instance {instance_id}: {exc}", file=sys.stderr, flush=True)
+    hours = max(0.0, (time.time() - create_wall) / 3600.0)
+    price = offer_dph(offer) or 0.0
+    total = record_spend(ledger_path, amount=price * hours, instance_id=instance_id,
+                         gpu_name=offer.get("gpu_name"), price_per_hour=price, hours=hours)
+    print(f"Run cost ~${price * hours:.3f} ({hours * 60:.1f} min @ ${price:g}/hr); "
+          f"cumulative ~${total:.3f}.", flush=True)
+
+
+def provision_instance(client: Any, offers: Sequence[dict[str, Any]], args: argparse.Namespace,
+                       public_key: str, private_key: Path, ledger_path: Path):
+    """Try offers in order until one becomes SSH-ready; destroy+record failed attempts.
+
+    Returns (offer, instance_id, target, instance_info, create_wall). Raises if no
+    offer reaches SSH within the (shortened) timeouts, so a dead host is abandoned
+    in minutes and the next offer is tried instead of burning the full wait.
+    """
+    attempts = max(1, min(args.max_attempts, len(offers)))
+    last_err: BaseException | None = None
+    for i in range(attempts):
+        offer = offers[i]
+        if i > 0:
+            display_offer_details(offer)
+        print(f"Attempt {i + 1}/{attempts}: {offer_summary(offer)}", flush=True)
+        instance_id = None
+        create_wall = time.time()
+        try:
+            create_result = client.create_instance(
+                id=int(offer["id"]), price=args.bid_price, disk=args.disk_gb,
+                image=args.image, label=args.label, onstart_cmd=args.onstart_cmd,
+                env=args.env, cancel_unavail=True,
+            )
+            instance_id = extract_instance_id(create_result)
+            print(f"Created Vast.ai instance: {instance_id}", flush=True)
+            attach_ssh_key(client, instance_id, public_key)
+            instance_info = wait_for_running(
+                client, instance_id,
+                timeout_seconds=args.instance_timeout_minutes * 60, poll_seconds=args.poll_seconds,
+            )
+            target = target_from_instance(instance_info)
+            print(f"SSH: ssh -p {target.port} -i {private_key} {target.destination}", flush=True)
+            wait_for_ssh(
+                target, identity_file=private_key,
+                timeout_seconds=args.ssh_timeout_minutes * 60, poll_seconds=args.poll_seconds,
+            )
+            print("SSH is ready.", flush=True)
+            return offer, instance_id, target, instance_info, create_wall
+        except (TimeoutError, RuntimeError) as exc:
+            last_err = exc
+            print(f"Attempt {i + 1} failed: {sanitize_exception(exc)}; abandoning host.",
+                  file=sys.stderr, flush=True)
+            if instance_id is not None:
+                destroy_and_record(client, instance_id, offer, create_wall, ledger_path, keep=False)
+    raise RuntimeError(f"No SSH-ready instance after {attempts} attempt(s): {last_err}")
 
 
 def run_lifecycle(args: argparse.Namespace) -> int:
@@ -512,27 +621,39 @@ def run_lifecycle(args: argparse.Namespace) -> int:
         storage=args.disk_gb,
         query=query,
     )
-    offer = choose_offer(normalize_offers(search_result))
+    offers = normalize_offers(search_result)
+    offer = choose_offer(offers)            # first offer, for dry-run display + cap preview
     display_offer_details(offer)
     print(f"Summary: {offer_summary(offer)}", flush=True)
 
-    # Translate the spend cap into a wall-clock timeout for the workload.
-    budget_seconds: float | None = None
-    if args.max_cost and args.max_cost > 0:
-        price_per_hour = offer_dph(offer)
-        if price_per_hour and price_per_hour > 0:
-            budget_seconds = args.max_cost / price_per_hour * 3600.0
-            print(
-                f"Spend cap ${args.max_cost:g} at ${price_per_hour:g}/hr -> "
-                f"workload auto-stopped after {budget_seconds / 60:.1f} min.",
-                flush=True,
+    # Cumulative spend ledger: refuse once the total budget is hit, and clamp the
+    # per-run cap to the remaining budget so many small runs cannot overspend.
+    ledger_path = args.ledger_file.expanduser()
+    if args.budget_reset:
+        ledger_path.parent.mkdir(parents=True, exist_ok=True)
+        ledger_path.write_text(json.dumps({"total_usd": 0.0, "entries": []}, indent=2), encoding="utf-8")
+        print(f"Reset spend ledger {ledger_path} to $0.", flush=True)
+    spent = load_spent(ledger_path)
+    if args.budget_total is not None:
+        if spent >= args.budget_total:
+            raise SystemExit(
+                f"Cumulative spend ~${spent:.3f} has reached the budget cap ${args.budget_total:g}; "
+                "refusing to launch. Raise --budget-total or pass --budget-reset."
             )
-        else:
-            print(
-                "Warning: could not determine offer price; spend cap not enforced.",
-                file=sys.stderr,
-                flush=True,
-            )
+        remaining = args.budget_total - spent
+        print(f"Budget: ~${spent:.3f} spent of ${args.budget_total:g}; ${remaining:.3f} remaining.", flush=True)
+        args.max_cost = min(args.max_cost, remaining) if (args.max_cost and args.max_cost > 0) else remaining
+
+    # Translate the per-run spend cap into a wall-clock timeout for the workload.
+    def cap_to_seconds(price: float | None) -> float | None:
+        if args.max_cost and args.max_cost > 0 and price and price > 0:
+            return args.max_cost / price * 3600.0
+        return None
+
+    budget_seconds = cap_to_seconds(offer_dph(offer))
+    if budget_seconds is not None:
+        print(f"Spend cap ${args.max_cost:g} at ${offer_dph(offer):g}/hr -> "
+              f"workload auto-stopped after {budget_seconds / 60:.1f} min.", flush=True)
 
     if not args.yes:
         print("Dry run only. Re-run with --yes to create the paid instance.", flush=True)
@@ -549,42 +670,15 @@ def run_lifecycle(args: argparse.Namespace) -> int:
     target: SshTarget | None = None
     caught: BaseException | None = None
     local_result_dir: Path | None = None
-    instance_info: dict[str, Any] | None = None
+    create_wall = time.time()
 
     try:
-        create_result = client.create_instance(
-            id=int(offer["id"]),
-            price=args.bid_price,
-            disk=args.disk_gb,
-            image=args.image,
-            label=args.label,
-            onstart_cmd=args.onstart_cmd,
-            env=args.env,
-            cancel_unavail=True,
+        # Try offers until one is SSH-ready; dead hosts are abandoned in minutes.
+        offer, instance_id, target, instance_info, create_wall = provision_instance(
+            client, offers, args, public_key, private_key, ledger_path,
         )
-        instance_id = extract_instance_id(create_result)
-        print(f"Created Vast.ai instance: {instance_id}", flush=True)
-
-        attach_ssh_key(client, instance_id, public_key)
-        instance_info = wait_for_running(
-            client,
-            instance_id,
-            timeout_seconds=args.instance_timeout_minutes * 60,
-            poll_seconds=args.poll_seconds,
-        )
-        target = target_from_instance(instance_info)
-        print(
-            f"SSH: ssh -p {target.port} -i {private_key} {target.destination}",
-            flush=True,
-        )
-
-        wait_for_ssh(
-            target,
-            identity_file=private_key,
-            timeout_seconds=args.ssh_timeout_minutes * 60,
-            poll_seconds=args.poll_seconds,
-        )
-        print("SSH is ready.", flush=True)
+        # recompute the workload timeout from the offer we actually got
+        budget_seconds = cap_to_seconds(offer_dph(offer))
 
         # Query and display GPU info
         gpu_info = query_gpu_info(target, private_key)
@@ -692,14 +786,7 @@ def run_lifecycle(args: argparse.Namespace) -> int:
                 print(f"Warning: failed to download results: {exc}", file=sys.stderr, flush=True)
 
         if instance_id is not None:
-            if args.keep_instance:
-                print(f"Keeping Vast.ai instance {instance_id}; remember to destroy it manually.", flush=True)
-            else:
-                try:
-                    client.destroy_instance(id=instance_id)
-                    print(f"Destroyed Vast.ai instance {instance_id}.", flush=True)
-                except Exception as exc:
-                    print(f"Warning: failed to destroy instance {instance_id}: {exc}", file=sys.stderr, flush=True)
+            destroy_and_record(client, instance_id, offer, create_wall, ledger_path, keep=args.keep_instance)
 
     if caught is not None:
         if isinstance(caught, subprocess.CalledProcessError):
